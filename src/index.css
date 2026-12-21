@@ -1,0 +1,68 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --brand-primary: #0500be;
+  --brand-primary-hover: #040099;
+  --brand-accent: #ff2e7a;
+  --brand-soft: #eef0ff;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: 'DM Sans', system-ui, sans-serif;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+  }
+}
+
+.bg-brand-primary {
+  background-color: var(--brand-primary);
+}
+.bg-brand-primary:hover {
+  background-color: var(--brand-primary-hover);
+}
+.text-brand-primary {
+  color: var(--brand-primary);
+}
+.border-brand-primary {
+  border-color: var(--brand-primary);
+}
+.bg-brand-accent {
+  background-color: var(--brand-accent);
+}
+.text-brand-accent {
+  color: var(--brand-accent);
+}
+.bg-brand-soft {
+  background-color: var(--brand-soft);
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(11, 11, 20, 0.14);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(11, 11, 20, 0.28);
+}
+
+/* Hide scrollbars cleanly where needed */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
