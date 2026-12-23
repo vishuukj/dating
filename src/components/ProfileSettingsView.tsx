@@ -1,5 +1,15 @@
-import React, { useState } from 'react';
-import { Check, Palette, Plus, Sparkles, X } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import {
+  Camera,
+  Check,
+  Database,
+  Loader2,
+  LogOut,
+  Palette,
+  Plus,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { BrandConfig } from '../config/brand';
 import { RelationshipIntent, UserOwnProfile } from '../types';
 import { BrandLogo } from './BrandMark';
@@ -7,9 +17,14 @@ import { BrandLogo } from './BrandMark';
 interface ProfileSettingsViewProps {
   brand: BrandConfig;
   profile: UserOwnProfile;
+  photos: string[];
+  isLiveBackend: boolean;
+  userEmail?: string;
   answeredCount: number;
   totalQuestions: number;
   onUpdateProfile: (next: UserOwnProfile) => void;
+  onUploadPhoto?: (file: File) => Promise<void>;
+  onSignOut?: () => void;
   onOpenBrandStudio: () => void;
   onBackToLanding: () => void;
 }
@@ -24,14 +39,22 @@ const INTENTS: RelationshipIntent[] = [
 export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
   brand,
   profile,
+  photos,
+  isLiveBackend,
+  userEmail,
   answeredCount,
   totalQuestions,
   onUpdateProfile,
+  onUploadPhoto,
+  onSignOut,
   onOpenBrandStudio,
   onBackToLanding,
 }) => {
   const [newInterest, setNewInterest] = useState('');
   const [savedToast, setSavedToast] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   const patch = (partial: Partial<UserOwnProfile>) => {
     onUpdateProfile({ ...profile, ...partial });
@@ -45,6 +68,21 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
     if (!cleaned || profile.interests.includes(cleaned)) return;
     patch({ interests: [...profile.interests, cleaned] });
     setNewInterest('');
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !onUploadPhoto) return;
+    setUploadError(null);
+    setUploading(true);
+    try {
+      await onUploadPhoto(file);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Photo upload failed.');
+    } finally {
+      setUploading(false);
+      if (fileRef.current) fileRef.current.value = '';
+    }
   };
 
   return (
@@ -81,27 +119,92 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
       <div className="bg-white rounded-[2rem] border border-black/8 shadow-sm p-6 sm:p-8 space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
-            <div className="w-16 h-16 rounded-full bg-brand-primary text-white flex items-center justify-center font-display text-2xl font-extrabold shadow-pop">
-              {profile.name.charAt(0).toUpperCase()}
+            <div className="relative">
+              {photos[0] ? (
+                <img
+                  src={photos[0]}
+                  alt={profile.name}
+                  className="w-16 h-16 rounded-full object-cover object-top shadow-pop border-2 border-white"
+                />
+              ) : (
+                <div className="w-16 h-16 rounded-full bg-brand-primary text-white flex items-center justify-center font-display text-2xl font-extrabold shadow-pop">
+                  {profile.name.charAt(0).toUpperCase()}
+                </div>
+              )}
+              {isLiveBackend && onUploadPhoto && (
+                <>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={handleFileChange}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileRef.current?.click()}
+                    disabled={uploading}
+                    className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-[#0B0B14] text-white flex items-center justify-center shadow border-2 border-white hover:opacity-90 transition"
+                    title="Upload profile photo"
+                  >
+                    {uploading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Camera className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </>
+              )}
             </div>
             <div>
               <h1 className="font-display text-2xl font-extrabold text-[#0B0B14]">
                 {profile.name}, {profile.age}
               </h1>
               <p className="text-xs text-[#0B0B14]/60">
-                {profile.job} · {profile.location} · {answeredCount}/{totalQuestions} quiz questions answered
+                {profile.job || 'Member'} · {profile.location || 'Add your city'} · {answeredCount}/{totalQuestions} quiz questions answered
               </p>
+              {userEmail && (
+                <p className="text-[11px] text-[#0B0B14]/45 mt-0.5">{userEmail}</p>
+              )}
             </div>
           </div>
-          {savedToast && (
-            <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 text-xs font-bold">
-              <Check className="w-3.5 h-3.5" />
-              Saved
+
+          <div className="flex items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold ${
+                isLiveBackend
+                  ? 'bg-emerald-50 text-emerald-700'
+                  : 'bg-amber-50 text-amber-800'
+              }`}
+            >
+              <Database className="w-3 h-3" />
+              {isLiveBackend ? 'Live Supabase' : 'Demo Mode'}
             </span>
-          )}
+            {savedToast && (
+              <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 text-xs font-bold">
+                <Check className="w-3.5 h-3.5" />
+                Saved
+              </span>
+            )}
+            {onSignOut && (
+              <button
+                onClick={onSignOut}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border border-black/12 text-xs font-bold text-[#0B0B14]/75 hover:border-rose-300 hover:text-rose-600 transition"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="grid sm:grid-cols-3 gap-4">
+        {uploadError && (
+          <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2 text-xs font-semibold text-rose-700">
+            {uploadError}
+          </div>
+        )}
+
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div>
             <label className="block text-xs font-bold uppercase tracking-wider text-[#0B0B14]/50 mb-1.5">
               Name
@@ -134,6 +237,19 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
               type="text"
               value={profile.location}
               onChange={(e) => patch({ location: e.target.value })}
+              placeholder="e.g. Mumbai, IN"
+              className="w-full px-4 py-2.5 rounded-xl border border-black/12 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-bold uppercase tracking-wider text-[#0B0B14]/50 mb-1.5">
+              Role / Job
+            </label>
+            <input
+              type="text"
+              value={profile.job}
+              onChange={(e) => patch({ job: e.target.value })}
+              placeholder="e.g. Designer"
               className="w-full px-4 py-2.5 rounded-xl border border-black/12 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]"
             />
           </div>
@@ -214,7 +330,9 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
 
         <div className="rounded-2xl bg-[#F7F8FC] p-4 flex items-center gap-3 text-xs text-[#0B0B14]/65">
           <Sparkles className="w-4 h-4 text-brand-primary shrink-0" />
-          All profile changes, quiz answers, likes, chats, and brand name customizations save automatically in your browser.
+          {isLiveBackend
+            ? 'Connected to Supabase — your profile edits, uploaded photos, quiz answers, likes, matches, and messages persist in real time.'
+            : 'Running in Demo Mode — sign up with a real account to sync your profile, photos, matches, and live chat with Supabase.'}
         </div>
       </div>
     </div>

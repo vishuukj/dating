@@ -50,7 +50,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
 
   const icebreakers = selected
     ? [
-        `Loved your prompt about ${selected.profile.interests[0].toLowerCase()} — what got you into it?`,
+        selected.profile.interests[0]
+          ? `Loved your prompt about ${selected.profile.interests[0].toLowerCase()} — what got you into it?`
+          : `Hey ${selected.profile.name}, what’s the highlight of your week so far?`,
         `We matched at ${selected.score.percent}%! Coffee walk or hidden dinner spot for a first date?`,
         selected.score.breakdown[0]
           ? `Saw we both answered "${selected.score.breakdown[0].theirOptionLabel}" — great minds.`

@@ -279,7 +279,11 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                   autoFocus
                   value={introText}
                   onChange={(e) => setIntroText(e.target.value)}
-                  placeholder={`Send an intro about ${profile.interests[0].toLowerCase()}...`}
+                  placeholder={
+                    profile.interests[0]
+                      ? `Send an intro about ${profile.interests[0].toLowerCase()}...`
+                      : `Write a thoughtful intro to ${profile.name}...`
+                  }
                   className="flex-1 px-4 py-3 rounded-full border border-black/15 focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)] text-sm"
                 />
                 <button

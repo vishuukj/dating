@@ -1,9 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Session } from '@supabase/supabase-js';
 import {
+  AlertTriangle,
   Compass,
   Heart,
   LayoutGrid,
   ListChecks,
+  Loader2,
   MessageCircle,
   Palette,
   User,
@@ -17,8 +20,21 @@ import {
 import { DEMO_PROFILES } from './data/profiles';
 import { INITIAL_USER_ANSWERS, MATCH_QUESTIONS } from './data/questions';
 import {
+  DbMessageRow,
+  deleteSwipe,
+  fetchWorkspaceData,
+  formatMessageTime,
+  recordSwipe,
+  sendMessageToMatch,
+  updateMyProfileInDb,
+  uploadAvatarPhoto,
+  upsertMyAnswer,
+} from './lib/api';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
+import {
   AppRoute,
   ChatMessage,
+  DatingProfile,
   UserAnswer,
   UserOwnProfile,
 } from './types';
@@ -64,12 +80,25 @@ export default function App() {
   const [brandStudioOpen, setBrandStudioOpen] = useState(false);
   const [authModal, setAuthModal] = useState<'signup' | 'signin' | null>(null);
 
+  // Supabase auth state
+  const [session, setSession] = useState<Session | null>(null);
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
+  const [syncLoading, setSyncLoading] = useState(false);
+  const [backendError, setBackendError] = useState<string | null>(null);
+
+  // Live vs Demo mode
+  const isLive = Boolean(session?.user && isSupabaseConfigured && supabase);
+
+  // App state
   const [userProfile, setUserProfile] = useState<UserOwnProfile>(DEFAULT_USER_PROFILE);
+  const [myPhotos, setMyPhotos] = useState<string[]>([]);
   const [userAnswers, setUserAnswers] = useState<Record<string, UserAnswer>>(INITIAL_USER_ANSWERS);
+  const [profilesList, setProfilesList] = useState<DatingProfile[]>(DEMO_PROFILES);
 
   const [likedIds, setLikedIds] = useState<Set<string>>(() => new Set(['maya']));
   const [passedIds, setPassedIds] = useState<Set<string>>(() => new Set());
   const [matchedIds, setMatchedIds] = useState<Set<string>>(() => new Set(['maya']));
+  const [matchIdByUserId, setMatchIdByUserId] = useState<Record<string, string>>({});
   const [sentIntros, setSentIntros] = useState<Record<string, string>>({});
   const [history, setHistory] = useState<{ id: string; action: 'like' | 'pass' }[]>([]);
 
@@ -90,19 +119,165 @@ export default function App() {
   const [inspectId, setInspectId] = useState<string | null>(null);
   const [celebrationId, setCelebrationId] = useState<string | null>(null);
 
+  const profileSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Sync brand config to document title + CSS vars + localStorage
   useEffect(() => {
     applyBrandToDocument(brand);
     saveBrandConfig(brand);
   }, [brand]);
 
+  // Helper to reset back to local demo data
+  const resetToDemoState = useCallback(() => {
+    setUserProfile(DEFAULT_USER_PROFILE);
+    setMyPhotos([]);
+    setUserAnswers(INITIAL_USER_ANSWERS);
+    setProfilesList(DEMO_PROFILES);
+    setLikedIds(new Set(['maya']));
+    setPassedIds(new Set());
+    setMatchedIds(new Set(['maya']));
+    setMatchIdByUserId({});
+    setSentIntros({});
+    setHistory([]);
+    setConversations({
+      maya: [
+        {
+          id: 'seed-1',
+          sender: 'them',
+          text: 'Saw you picked slow coffee & deep conversations — I know a tucked-away courtyard cafe with the best cardamom buns.',
+          timestamp: '10:14 AM',
+          isIntro: true,
+        },
+      ],
+    });
+    setActiveChatId('maya');
+    setBackendError(null);
+  }, []);
+
+  // Load real Supabase workspace for signed-in user
+  const loadLiveWorkspace = useCallback(async (userId: string) => {
+    setSyncLoading(true);
+    setBackendError(null);
+    try {
+      const data = await fetchWorkspaceData(userId);
+      setUserProfile(data.myProfile);
+      setMyPhotos(data.myPhotos);
+      setUserAnswers(data.myAnswers);
+      setProfilesList(data.otherProfiles);
+      setLikedIds(data.likedIds);
+      setPassedIds(data.passedIds);
+      setMatchedIds(data.matchedIds);
+      setMatchIdByUserId(data.matchIdByUserId);
+      setSentIntros(data.sentIntros);
+      setConversations(data.conversations);
+      setHistory([]);
+      const firstMatched = Array.from(data.matchedIds)[0] ?? null;
+      setActiveChatId(firstMatched);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load data from Supabase.';
+      setBackendError(
+        msg.includes('does not exist')
+          ? 'Database tables not found yet. Run supabase/schema.sql in your Supabase SQL Editor, then refresh.'
+          : msg
+      );
+    } finally {
+      setSyncLoading(false);
+    }
+  }, []);
+
+  // Subscribe to Supabase Auth session changes
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session);
+      setAuthReady(true);
+      if (data.session?.user) {
+        loadLiveWorkspace(data.session.user.id);
+      }
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
+      if (nextSession?.user) {
+        loadLiveWorkspace(nextSession.user.id);
+      } else {
+        resetToDemoState();
+      }
+    });
+
+    return () => {
+      listener.subscription.unsubscribe();
+    };
+  }, [loadLiveWorkspace, resetToDemoState]);
+
+  // Realtime subscriptions for incoming matches & messages
+  const matchIdByUserIdRef = useRef(matchIdByUserId);
+  matchIdByUserIdRef.current = matchIdByUserId;
+
+  useEffect(() => {
+    if (!isLive || !supabase || !session?.user) return;
+    const myId = session.user.id;
+
+    const channel = supabase
+      .channel(`kindred-live-${myId}`)
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'matches' },
+        (payload) => {
+          const row = payload.new as { id: string; user_a: string; user_b: string };
+          if (row.user_a !== myId && row.user_b !== myId) return;
+          const otherId = row.user_a === myId ? row.user_b : row.user_a;
+          setMatchedIds((prev) => new Set(prev).add(otherId));
+          setMatchIdByUserId((prev) => ({ ...prev, [otherId]: row.id }));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'messages' },
+        (payload) => {
+          const row = payload.new as DbMessageRow;
+          const entry = Object.entries(matchIdByUserIdRef.current).find(
+            ([, mId]) => mId === row.match_id
+          );
+          if (!entry) return;
+          const otherId = entry[0];
+          setConversations((prev) => {
+            const existing = prev[otherId] ?? [];
+            if (existing.some((m) => m.id === row.id)) return prev;
+            return {
+              ...prev,
+              [otherId]: [
+                ...existing,
+                {
+                  id: row.id,
+                  sender: row.sender_id === myId ? 'me' : 'them',
+                  text: row.text,
+                  timestamp: formatMessageTime(row.created_at),
+                  isIntro: row.is_intro,
+                },
+              ],
+            };
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase?.removeChannel(channel);
+    };
+  }, [isLive, session?.user]);
+
   const scoredProfiles = useMemo(
     () =>
-      DEMO_PROFILES.map((profile) => ({
+      profilesList.map((profile) => ({
         profile,
         score: calculateMatchScore(userAnswers, profile, MATCH_QUESTIONS),
       })),
-    [userAnswers]
+    [profilesList, userAnswers]
   );
 
   const deck = useMemo(
@@ -119,31 +294,59 @@ export default function App() {
   );
 
   const likesYouCount = useMemo(
-    () => scoredProfiles.filter(({ profile }) => profile.likedMe && !matchedIds.has(profile.id)).length,
+    () =>
+      scoredProfiles.filter(({ profile }) => profile.likedMe && !matchedIds.has(profile.id))
+        .length,
     [scoredProfiles, matchedIds]
   );
 
   const handleQuickAnswer = (questionId: string, optionId: string) => {
-    setUserAnswers((prev) => {
-      const existing = prev[questionId];
-      return {
-        ...prev,
-        [questionId]: {
-          optionId,
-          acceptableOptionIds: [optionId],
-          importance: existing?.importance ?? 10,
-          note: existing?.note,
-        },
-      };
-    });
+    const existing = userAnswers[questionId];
+    const nextAns: UserAnswer = {
+      optionId,
+      acceptableOptionIds: [optionId],
+      importance: existing?.importance ?? 10,
+      note: existing?.note,
+    };
+    setUserAnswers((prev) => ({ ...prev, [questionId]: nextAns }));
+    if (isLive && session?.user) {
+      upsertMyAnswer(session.user.id, questionId, nextAns).catch((err) =>
+        setBackendError(err instanceof Error ? err.message : 'Failed to save answer.')
+      );
+    }
   };
 
   const handleUpdateAnswer = (questionId: string, answer: UserAnswer) => {
     setUserAnswers((prev) => ({ ...prev, [questionId]: answer }));
+    if (isLive && session?.user) {
+      upsertMyAnswer(session.user.id, questionId, answer).catch((err) =>
+        setBackendError(err instanceof Error ? err.message : 'Failed to save answer.')
+      );
+    }
   };
 
-  const handleLike = (id: string) => {
-    const profile = DEMO_PROFILES.find((p) => p.id === id);
+  const handleUpdateProfile = (next: UserOwnProfile) => {
+    setUserProfile(next);
+    if (!isLive || !session?.user) return;
+    if (profileSaveTimer.current) clearTimeout(profileSaveTimer.current);
+    const uid = session.user.id;
+    profileSaveTimer.current = setTimeout(() => {
+      updateMyProfileInDb(uid, next).catch((err) =>
+        setBackendError(err instanceof Error ? err.message : 'Failed to save profile.')
+      );
+    }, 500);
+  };
+
+  const handleUploadPhoto = async (file: File) => {
+    if (!isLive || !session?.user) return;
+    const url = await uploadAvatarPhoto(session.user.id, file);
+    const nextPhotos = [url, ...myPhotos.filter((p) => p !== url)];
+    setMyPhotos(nextPhotos);
+    await updateMyProfileInDb(session.user.id, userProfile, nextPhotos);
+  };
+
+  const handleLike = async (id: string, introText?: string) => {
+    const profile = profilesList.find((p) => p.id === id);
     if (!profile) return;
 
     setLikedIds((prev) => new Set(prev).add(id));
@@ -154,6 +357,23 @@ export default function App() {
     });
     setHistory((prev) => [...prev, { id, action: 'like' }]);
 
+    if (isLive && session?.user) {
+      try {
+        const result = await recordSwipe(session.user.id, id, 'like', introText);
+        if (result.matched && result.matchId) {
+          setMatchedIds((prev) => new Set(prev).add(id));
+          setMatchIdByUserId((prev) => ({ ...prev, [id]: result.matchId! }));
+          setCelebrationId(id);
+          // Refresh messages for any intros created by the database trigger
+          loadLiveWorkspace(session.user.id);
+        }
+      } catch (err) {
+        setBackendError(err instanceof Error ? err.message : 'Failed to record like.');
+      }
+      return;
+    }
+
+    // Demo fallback
     if (profile.likedMe && !matchedIds.has(id)) {
       setMatchedIds((prev) => new Set(prev).add(id));
       if (profile.introFromThem) {
@@ -176,12 +396,20 @@ export default function App() {
     }
   };
 
-  const handlePass = (id: string) => {
+  const handlePass = async (id: string) => {
     setPassedIds((prev) => new Set(prev).add(id));
     setHistory((prev) => [...prev, { id, action: 'pass' }]);
+
+    if (isLive && session?.user) {
+      try {
+        await recordSwipe(session.user.id, id, 'pass');
+      } catch (err) {
+        setBackendError(err instanceof Error ? err.message : 'Failed to record pass.');
+      }
+    }
   };
 
-  const handleUndo = () => {
+  const handleUndo = async () => {
     const last = history[history.length - 1];
     if (!last) return;
     setHistory((prev) => prev.slice(0, -1));
@@ -198,12 +426,49 @@ export default function App() {
         return next;
       });
     }
+
+    if (isLive && session?.user) {
+      try {
+        await deleteSwipe(session.user.id, last.id);
+      } catch (err) {
+        setBackendError(err instanceof Error ? err.message : 'Failed to undo swipe.');
+      }
+    }
   };
 
-  const handleSendMessage = (id: string, text: string, isIntro = false) => {
-    const profile = DEMO_PROFILES.find((p) => p.id === id);
+  const handleSendMessage = async (id: string, text: string, isIntro = false) => {
+    const profile = profilesList.find((p) => p.id === id);
     if (!profile) return;
 
+    if (isLive && session?.user) {
+      const matchId = matchIdByUserId[id];
+      if (!matchId) return;
+      try {
+        const saved = await sendMessageToMatch(matchId, session.user.id, text, isIntro);
+        setConversations((prev) => {
+          const existing = prev[id] ?? [];
+          if (existing.some((m) => m.id === saved.id)) return prev;
+          return {
+            ...prev,
+            [id]: [
+              ...existing,
+              {
+                id: saved.id,
+                sender: 'me',
+                text: saved.text,
+                timestamp: formatMessageTime(saved.created_at),
+                isIntro: saved.is_intro,
+              },
+            ],
+          };
+        });
+      } catch (err) {
+        setBackendError(err instanceof Error ? err.message : 'Failed to send message.');
+      }
+      return;
+    }
+
+    // Demo simulated reply
     const msg: ChatMessage = {
       id: `${Date.now()}-me`,
       sender: 'me',
@@ -217,10 +482,13 @@ export default function App() {
       [id]: [...(prev[id] ?? []), msg],
     }));
 
-    // Friendly simulated reply
     setTypingId(id);
     setTimeout(() => {
       const pool = profile.replyPool;
+      if (pool.length === 0) {
+        setTypingId(null);
+        return;
+      }
       const replyText = pool[Math.floor(Math.random() * pool.length)];
       setConversations((prev) => ({
         ...prev,
@@ -238,13 +506,21 @@ export default function App() {
     }, 1150);
   };
 
-  const handleSendIntro = (id: string, text: string) => {
+  const handleSendIntro = async (id: string, text: string) => {
     setSentIntros((prev) => ({ ...prev, [id]: text }));
-    handleLike(id);
-    const profile = DEMO_PROFILES.find((p) => p.id === id);
-    if (profile?.likedMe) {
-      handleSendMessage(id, text, true);
+    await handleLike(id, text);
+    if (!isLive) {
+      const profile = profilesList.find((p) => p.id === id);
+      if (profile?.likedMe) {
+        handleSendMessage(id, text, true);
+      }
     }
+  };
+
+  const handleSignOut = async () => {
+    if (supabase) await supabase.auth.signOut();
+    resetToDemoState();
+    setRoute('landing');
   };
 
   const openChat = (id: string, firstMessage?: string) => {
@@ -267,6 +543,14 @@ export default function App() {
     { id: 'profile', label: 'Profile', icon: User },
   ];
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F5F6FA]">
+        <Loader2 className="w-7 h-7 animate-spin text-brand-primary" />
+      </div>
+    );
+  }
+
   return (
     <>
       {route === 'landing' ? (
@@ -277,7 +561,7 @@ export default function App() {
           userAnswers={userAnswers}
           onAnswerQuestion={handleQuickAnswer}
           onJoin={() => setAuthModal('signup')}
-          onSignIn={() => setAuthModal('signin')}
+          onSignIn={() => (session?.user ? setRoute('discover') : setAuthModal('signin'))}
           onOpenBrandStudio={() => setBrandStudioOpen(true)}
         />
       ) : (
@@ -323,88 +607,128 @@ export default function App() {
                 })}
               </nav>
 
-              {/* Right Quick Rename */}
-              <button
-                onClick={() => setBrandStudioOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-black/12 bg-white hover:border-black/30 text-xs font-bold text-[#0B0B14] transition shadow-sm"
-                title="Change app name & theme anytime"
-              >
-                <Palette className="w-3.5 h-3.5 text-brand-accent" />
-                <span>Rename</span>
-              </button>
+              {/* Right Quick Rename + Status */}
+              <div className="flex items-center gap-2">
+                {!isLive && isSupabaseConfigured && (
+                  <button
+                    onClick={() => setAuthModal('signin')}
+                    className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold hover:bg-amber-100 transition"
+                  >
+                    Demo · Sign in
+                  </button>
+                )}
+                <button
+                  onClick={() => setBrandStudioOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-black/12 bg-white hover:border-black/30 text-xs font-bold text-[#0B0B14] transition shadow-sm"
+                  title="Change app name & theme anytime"
+                >
+                  <Palette className="w-3.5 h-3.5 text-brand-accent" />
+                  <span>Rename</span>
+                </button>
+              </div>
             </div>
           </header>
 
+          {/* Backend Setup / Error Banner */}
+          {backendError && (
+            <div className="max-w-5xl mx-auto w-full px-4 sm:px-6 pt-4">
+              <div className="rounded-2xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs font-semibold text-amber-900 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                <div className="flex-1">{backendError}</div>
+                <button
+                  onClick={() => setBackendError(null)}
+                  className="text-amber-700 hover:underline shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Active Workspace View */}
           <main className="flex-1">
-            {route === 'discover' && (
-              <DiscoverView
-                deck={deck}
-                canUndo={history.length > 0}
-                onUndo={handleUndo}
-                onLike={handleLike}
-                onPass={handlePass}
-                onSendIntro={handleSendIntro}
-                onResetDeck={() => {
-                  setPassedIds(new Set());
-                  setLikedIds(new Set(matchedIds));
-                }}
-                onInspectProfile={setInspectId}
-              />
-            )}
+            {syncLoading ? (
+              <div className="py-24 flex flex-col items-center justify-center gap-3 text-sm font-semibold text-[#0B0B14]/60">
+                <Loader2 className="w-7 h-7 animate-spin text-brand-primary" />
+                Syncing your live matches from Supabase...
+              </div>
+            ) : (
+              <>
+                {route === 'discover' && (
+                  <DiscoverView
+                    deck={deck}
+                    canUndo={history.length > 0}
+                    onUndo={handleUndo}
+                    onLike={(id) => handleLike(id)}
+                    onPass={handlePass}
+                    onSendIntro={handleSendIntro}
+                    onResetDeck={() => {
+                      setPassedIds(new Set());
+                      if (!isLive) setLikedIds(new Set(matchedIds));
+                    }}
+                    onInspectProfile={setInspectId}
+                  />
+                )}
 
-            {route === 'matches' && (
-              <MatchesGridView
-                profiles={scoredProfiles}
-                likedIds={likedIds}
-                matchedIds={matchedIds}
-                onLike={handleLike}
-                onInspectProfile={setInspectId}
-              />
-            )}
+                {route === 'matches' && (
+                  <MatchesGridView
+                    profiles={scoredProfiles}
+                    likedIds={likedIds}
+                    matchedIds={matchedIds}
+                    onLike={(id) => handleLike(id)}
+                    onInspectProfile={setInspectId}
+                  />
+                )}
 
-            {route === 'likes' && (
-              <LikesView
-                profiles={scoredProfiles}
-                likedIds={likedIds}
-                matchedIds={matchedIds}
-                sentIntros={sentIntros}
-                onLike={handleLike}
-                onMessage={(id) => openChat(id)}
-                onInspectProfile={setInspectId}
-              />
-            )}
+                {route === 'likes' && (
+                  <LikesView
+                    profiles={scoredProfiles}
+                    likedIds={likedIds}
+                    matchedIds={matchedIds}
+                    sentIntros={sentIntros}
+                    onLike={(id) => handleLike(id)}
+                    onMessage={(id) => openChat(id)}
+                    onInspectProfile={setInspectId}
+                  />
+                )}
 
-            {route === 'messages' && (
-              <MessagesView
-                matchedProfiles={matchedProfiles}
-                conversations={conversations}
-                activeChatId={activeChatId}
-                typingId={typingId}
-                onSelectChat={setActiveChatId}
-                onSendMessage={handleSendMessage}
-                onInspectProfile={setInspectId}
-              />
-            )}
+                {route === 'messages' && (
+                  <MessagesView
+                    matchedProfiles={matchedProfiles}
+                    conversations={conversations}
+                    activeChatId={activeChatId}
+                    typingId={typingId}
+                    onSelectChat={setActiveChatId}
+                    onSendMessage={(id, text) => handleSendMessage(id, text)}
+                    onInspectProfile={setInspectId}
+                  />
+                )}
 
-            {route === 'questions' && (
-              <QuestionsView
-                questions={MATCH_QUESTIONS}
-                userAnswers={userAnswers}
-                onUpdateAnswer={handleUpdateAnswer}
-              />
-            )}
+                {route === 'questions' && (
+                  <QuestionsView
+                    questions={MATCH_QUESTIONS}
+                    userAnswers={userAnswers}
+                    onUpdateAnswer={handleUpdateAnswer}
+                  />
+                )}
 
-            {route === 'profile' && (
-              <ProfileSettingsView
-                brand={brand}
-                profile={userProfile}
-                answeredCount={Object.keys(userAnswers).length}
-                totalQuestions={MATCH_QUESTIONS.length}
-                onUpdateProfile={setUserProfile}
-                onOpenBrandStudio={() => setBrandStudioOpen(true)}
-                onBackToLanding={() => setRoute('landing')}
-              />
+                {route === 'profile' && (
+                  <ProfileSettingsView
+                    brand={brand}
+                    profile={userProfile}
+                    photos={myPhotos}
+                    isLiveBackend={isLive}
+                    userEmail={session?.user?.email}
+                    answeredCount={Object.keys(userAnswers).length}
+                    totalQuestions={MATCH_QUESTIONS.length}
+                    onUpdateProfile={handleUpdateProfile}
+                    onUploadPhoto={isLive ? handleUploadPhoto : undefined}
+                    onSignOut={isLive ? handleSignOut : undefined}
+                    onOpenBrandStudio={() => setBrandStudioOpen(true)}
+                    onBackToLanding={() => setRoute('landing')}
+                  />
+                )}
+              </>
             )}
           </main>
 
@@ -450,8 +774,13 @@ export default function App() {
         brand={brand}
         userProfile={userProfile}
         onClose={() => setAuthModal(null)}
-        onComplete={(patch) => {
+        onSwitchMode={(m) => setAuthModal(m)}
+        onDemoEnter={(patch) => {
           if (patch) setUserProfile((prev) => ({ ...prev, ...patch }));
+          setAuthModal(null);
+          setRoute('discover');
+        }}
+        onAuthSuccess={() => {
           setAuthModal(null);
           setRoute('discover');
         }}
@@ -463,7 +792,7 @@ export default function App() {
         isLiked={inspectId ? likedIds.has(inspectId) : false}
         isMatched={inspectId ? matchedIds.has(inspectId) : false}
         onClose={() => setInspectId(null)}
-        onLike={handleLike}
+        onLike={(id) => handleLike(id)}
         onPass={handlePass}
         onSendIntro={handleSendIntro}
         onMessage={(id) => openChat(id)}
